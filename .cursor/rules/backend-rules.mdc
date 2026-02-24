@@ -1,0 +1,165 @@
+---
+description: Backend engineering rules — FastAPI, DuckDB, PostgreSQL, auth, API design. Applied to all Python files.
+globs: backend/**/*.py
+alwaysApply: false
+---
+
+# Backend Engineering Rules
+
+## Stack
+- Python 3.11+, FastAPI, DuckDB, PostgreSQL (via SQLAlchemy async + asyncpg), Alembic
+- Dependency management: `uv` with `pyproject.toml`
+- All models: Pydantic v2. All type hints required. Use `from __future__ import annotations`.
+
+## Project Layout
+```
+backend/app/
+├── main.py
+├── api/routes/
+│   ├── runs.py          # Run selection
+│   ├── summary.py       # Aggregated comparison
+│   ├── drilldown.py
+│   ├── drillthrough.py
+│   ├── vectors.py       # P&L vector detail
+│   ├── statistics.py
+│   ├── flags.py         # Outlier flag management
+│   └── export.py
+├── core/
+│   ├── config.py        # Settings via pydantic-settings
+│   ├── auth.py          # OIDC/AD
+│   └── logging.py       # Structured audit logging
+├── db/
+│   ├── duckdb_pool.py   # Connection pool + semaphore
+│   ├── query_builder.py # ALL SQL generated here
+│   └── parquet_catalog.py
+├── models/
+│   ├── run.py
+│   ├── filters.py       # FilterContext
+│   ├── comparison.py
+│   └── statistics.py
+├── services/
+│   ├── comparison_service.py
+│   ├── statistics_service.py
+│   └── flag_service.py
+└── postgres/
+    ├── models.py        # SQLAlchemy ORM (flags, notes, run metadata)
+    └── migrations/      # Alembic
+```
+
+## DuckDB Connection Pool (Critical)
+DuckDB has concurrency limitations. Always use the pool — never instantiate DuckDB connections directly in route handlers.
+
+```python
+# db/duckdb_pool.py
+class DuckDBPool:
+    def __init__(self, max_connections: int = 8, timeout: int = 30):
+        self._semaphore = asyncio.Semaphore(max_connections)
+        self._timeout = timeout
+
+    @asynccontextmanager
+    async def acquire(self):
+        async with asyncio.timeout(self._timeout):
+            async with self._semaphore:
+                conn = duckdb.connect()
+                conn.execute("SET s3_endpoint=?", [settings.S3_ENDPOINT_URL])
+                try:
+                    yield conn
+                finally:
+                    conn.close()
+```
+
+## Query Builder (Only Place SQL is Written)
+`query_builder.py` is the single source of truth for all SQL. Route handlers call service functions which call the query builder. Never construct SQL in routes or services.
+
+```python
+# db/query_builder.py
+class QueryBuilder:
+    def build_summary_query(self, ctx: FilterContext) -> tuple[str, list]:
+        """Returns (sql, params). Always parameterised — never f-strings for values."""
+        ...
+
+    def build_drilldown_query(self, ctx: FilterContext) -> tuple[str, list]:
+        ...
+
+    def build_vector_detail_query(self, ctx: FilterContext) -> tuple[str, list]:
+        ...
+
+    def _apply_filters(self, ctx: FilterContext) -> tuple[str, list]:
+        """Builds WHERE clause from FilterContext. Adds flag exclusion subquery if exclude_flagged=True."""
+        ...
+```
+
+## API Design Rules
+- All comparison endpoints are POST (FilterContext is the request body)
+- All responses are Pydantic models — never return raw dicts or DataFrames
+- Structured error responses: `{"error": "...", "code": "...", "detail": "..."}`
+- Max 10,000 rows returned to frontend from any endpoint
+- Vector detail endpoint: max 1,000 scenarios (sample if needed, preserve tails)
+
+```
+GET  /api/runs?cob_date=
+GET  /api/runs/{run_id}
+POST /api/comparison/summary
+POST /api/comparison/drilldown
+POST /api/comparison/drillthrough
+POST /api/comparison/vector-detail
+POST /api/comparison/statistics
+POST /api/comparison/trend
+POST /api/flags
+DELETE /api/flags/{flag_id}
+GET  /api/flags?run_id=&cob_date=
+POST /api/export/csv
+POST /api/export/excel
+```
+
+## Authentication
+- OIDC via Active Directory. Use `authlib` for OIDC discovery + token validation.
+- Every request must carry a valid bearer token.
+- User identity (`sub` claim) is extracted and logged with every query for audit purposes.
+- Role claims from AD groups map to data access permissions (Phase 2).
+
+## Audit Logging
+Every DuckDB query execution must log:
+- user_id, timestamp, query duration (ms), FilterContext (as JSON), row count returned, query hash
+Use structured JSON logging (`structlog`). Write to a log file AND the PostgreSQL `audit_log` table.
+
+## PostgreSQL Models (Flags & Annotations — Not Market Data)
+```python
+class OutlierFlag(Base):
+    id: UUID (primary key)
+    flagged_by: str
+    flagged_at: datetime
+    run_id: str
+    cob_date: date
+    book_id: str
+    risk_factor: str | None      # None = flag whole book
+    scenario_index: int | None   # None = flag whole position
+    flag_type: Literal["DATA_ERROR", "KNOWN_OUTLIER", "UNDER_INVESTIGATION"]
+    reason: str
+    is_active: bool
+```
+
+## Testing Rules
+- `pytest` + `pytest-asyncio` for all backend tests
+- `query_builder.py` and `statistics_service.py` must have comprehensive unit tests — these are the most critical modules
+- Use DuckDB in-memory with fixture Parquet data for query builder tests
+- Never test against real S3 or production data
+- Minimum coverage targets: query_builder 90%, statistics_service 85%
+
+## Environment Variables
+```env
+S3_ENDPOINT_URL=http://minio:9000
+S3_BUCKET=market-risk-parquet
+S3_ACCESS_KEY=
+S3_SECRET_KEY=
+PARQUET_BASE_PATH=s3://market-risk-parquet/runs/
+DATABASE_URL=postgresql+asyncpg://user:pass@postgres:5432/risk_validation
+DUCKDB_MAX_CONNECTIONS=8
+DUCKDB_QUERY_TIMEOUT_SECONDS=30
+DUCKDB_MEMORY_LIMIT=8GB
+OIDC_DISCOVERY_URL=https://ad.internal/openid-configuration
+OIDC_CLIENT_ID=
+OIDC_CLIENT_SECRET=
+LOG_LEVEL=INFO
+CORS_ORIGINS=http://localhost:5173
+```

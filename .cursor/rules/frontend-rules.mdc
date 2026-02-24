@@ -1,0 +1,168 @@
+---
+description: Frontend engineering rules — React, TypeScript, AG Grid, charting, URL state, drill navigation. Applied to all frontend files.
+globs: frontend/**/*.tsx,frontend/**/*.ts
+alwaysApply: false
+---
+
+# Frontend Engineering Rules
+
+## Stack
+- React 18 + TypeScript (strict mode, no `any`)
+- Vite, Tailwind CSS
+- AG Grid (Community or Enterprise) for comparison tables
+- ECharts (via `echarts-for-react`) for P&L vector charts and histograms
+- Zustand for client state, TanStack Query for server state
+- React Router v6 for routing
+- Vitest for tests
+
+## Project Layout
+```
+frontend/src/
+├── app/
+│   ├── App.tsx
+│   └── router.tsx
+├── features/
+│   ├── run-selector/       # CoB date + run picker
+│   ├── summary-view/       # Top-level 3-way comparison table
+│   ├── drill-down/         # Drilldown table + context panel
+│   ├── drill-through/      # Cross-dimension pivot view
+│   ├── vector-detail/      # P&L vector charts + stats panel
+│   ├── outlier-manager/    # Flag / unflag modal + toggle
+│   └── breadcrumb/         # Navigation trail
+├── hooks/
+│   ├── useFilterContext.ts  # URL-synced filter state (source of truth)
+│   ├── useComparisonQuery.ts
+│   └── useDrillNavigation.ts
+├── components/
+│   ├── ComparisonTable/
+│   ├── VectorChart/
+│   ├── DeviationHeatmap/
+│   ├── StatsSummaryPanel/
+│   └── OutlierBadge/
+├── store/
+│   └── comparisonStore.ts  # Zustand — UI state only, not filter context
+├── api/
+│   └── client.ts           # TanStack Query hooks wrapping fetch calls
+└── types/
+    └── index.ts            # Shared types mirroring backend Pydantic models
+```
+
+## URL-Synced Filter State (Most Important Rule)
+FilterContext lives in the URL. Zustand is for UI state only (panel open/closed, column visibility, etc.). If the URL and Zustand diverge, URL wins.
+
+```typescript
+// hooks/useFilterContext.ts
+export function useFilterContext() {
+  const [searchParams, setSearchParams] = useSearchParams()
+
+  const ctx: FilterContext = useMemo(() => ({
+    runIds: searchParams.getAll('run_id'),
+    cobDate: searchParams.get('cob_date') ?? '',
+    businessArea: searchParams.get('business_area') ?? undefined,
+    desk: searchParams.get('desk') ?? undefined,
+    bookId: searchParams.get('book_id') ?? undefined,
+    riskFactorGroup: searchParams.get('risk_factor_group') ?? undefined,
+    riskFactor: searchParams.get('risk_factor') ?? undefined,
+    excludeFlagged: searchParams.get('exclude_flagged') !== 'false',
+    groupBy: searchParams.get('group_by') ?? 'business_area',
+  }), [searchParams])
+
+  const setFilter = useCallback((patch: Partial<FilterContext>) => {
+    setSearchParams(prev => ({ ...Object.fromEntries(prev), ...toParams(patch) }))
+  }, [setSearchParams])
+
+  return { ctx, setFilter }
+}
+```
+
+This means every view is **bookmarkable and shareable** by default.
+
+## ComparisonTable Component Rules
+- Built on AG Grid. Each run gets a **column group** with sub-columns: VaR99, VaR97.5, ES97.5, Mean.
+- Difference column groups follow: ΔNG−TG, ΔFR−TG, ΔFR−NG (signed values + % deviation sub-columns).
+- **Cell renderer for deviation cells:** diverging red-white-green background. Red = Full Reval > Grid (grid understates risk). Green = Grid > Full Reval. Intensity proportional to `|delta / fr_value|`.
+- **Right-click context menu on every row:**
+  - "Drill Down" → advances `group_by` one level, adds filter for clicked row
+  - "Drill Through →" → submenu: By Risk Factor Group | By Product Group | View P&L Vectors | CoB Date Trend
+  - "Flag as Outlier…" → opens OutlierManager modal with context pre-filled
+- Rows with active flags: show `OutlierBadge` icon in a dedicated column. Tooltip shows flag reason.
+- Column headers must display: methodology label + run_id (truncated) + cob_date.
+- Loading state: skeleton rows (not spinner) to preserve table layout during queries.
+
+## VectorChart Component Rules
+- Three overlaid P&L vector distributions on a single chart
+- Colour coding (consistent across entire app):
+  - Traditional Grid: `#3B82F6` (blue)
+  - New Grid: `#F97316` (orange)
+  - Full Reval: `#22C55E` (green)
+- A separate panel below shows the **difference vector** (FR − TG) as its own histogram in `#A855F7` (purple)
+- VaR and ES thresholds shown as labelled vertical dashed lines
+- Flagged scenarios highlighted with a red dot overlay
+- Toggle buttons: Histogram | Sorted Scenarios (waterfall) | Both
+- Chart must render within 500ms for up to 1,000 scenarios
+
+## Breadcrumb Component Rules
+Each step in the breadcrumb is a `FilterContextSnapshot` — a copy of the full FilterContext at that navigation step. Clicking a breadcrumb step restores that entire snapshot to the URL.
+
+```typescript
+interface BreadcrumbStep {
+  label: string        // e.g. "Rates Desk" or "IR_SWAP"
+  dimension: string    // e.g. "desk" or "risk_factor_group"
+  snapshot: FilterContext
+}
+```
+
+Breadcrumb is stored in `sessionStorage` (not URL — it would make URLs too long). On page reload, breadcrumb resets to a single step derived from the current URL.
+
+## StatsSummaryPanel Component
+Renders a comparison table of all statistical measures side-by-side for all selected runs, plus difference columns. Rows: VaR99, VaR97.5, ES97.5, Mean, StdDev, IQR(diff), MAD(diff), Q1/Median/Q3(diff). Always visible at the bottom of drill-down and vector-detail views.
+
+## useDrillNavigation Hook
+Encapsulates all drill logic. No drill logic in components.
+
+```typescript
+export function useDrillNavigation() {
+  const { ctx, setFilter } = useFilterContext()
+  const { addStep } = useBreadcrumb()
+
+  const drillDown = (rowValue: string) => {
+    const nextLevel = getNextLevel(ctx.groupBy)  // org/product/riskfactor hierarchy
+    addStep({ label: rowValue, dimension: ctx.groupBy, snapshot: ctx })
+    setFilter({ [ctx.groupBy]: rowValue, groupBy: nextLevel })
+  }
+
+  const drillThrough = (rowValue: string, targetDimension: string) => {
+    addStep({ label: rowValue, dimension: ctx.groupBy, snapshot: ctx })
+    setFilter({ [ctx.groupBy]: rowValue, groupBy: targetDimension })
+  }
+
+  return { drillDown, drillThrough }
+}
+```
+
+## TanStack Query Rules
+- All API calls go through typed hooks in `api/client.ts`
+- Query keys always include the full FilterContext so cache invalidation is automatic
+- `staleTime`: 2 minutes for summary views, 30 seconds for vector detail
+- Show elapsed time in the loading indicator (users need to know a query is running)
+- On error, show the structured error from the API (`error.detail`) not a generic message
+
+## TypeScript Rules
+- Strict mode. No `any`. No `as unknown as X` casts.
+- Types in `types/index.ts` must mirror backend Pydantic models exactly
+- AG Grid column definitions must be typed with `ColDef<YourRowType>`
+- All API response shapes must have corresponding TypeScript interfaces
+
+## Styling Rules
+- Tailwind only. No custom CSS files except for AG Grid theme overrides.
+- Use AG Grid's `alpine` theme with dark mode support
+- Deviation cell colouring is handled via AG Grid `cellStyle` callbacks, not CSS classes
+- App supports light and dark mode — use Tailwind `dark:` variants throughout
+
+## Testing Rules
+- Vitest + React Testing Library
+- Test `useDrillNavigation`, `useFilterContext`, and `useBreadcrumb` hooks thoroughly
+- Test `ComparisonTable` context menu actions (mock AG Grid)
+- Test URL serialisation/deserialisation of FilterContext round-trips
+
+

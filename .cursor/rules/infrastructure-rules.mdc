@@ -1,0 +1,93 @@
+---
+description: Infrastructure, Docker, deployment, and environment rules. Applied when working on infra, Docker, or config files.
+globs: docker-compose.yml,**/Dockerfile,**/kubernetes/**,**/deploy/**,.env*
+alwaysApply: false
+---
+
+# Infrastructure & Deployment Rules
+
+## Deployment Target
+On-premises infrastructure. No data leaves the internal network. All services run in containers.
+
+## Docker Compose (Development)
+Services required:
+- `backend` — FastAPI app (Python 3.11, uvicorn)
+- `frontend` — Vite dev server (or nginx for prod build)
+- `postgres` — PostgreSQL 15 (flags, annotations, run metadata, audit logs)
+- `minio` — S3-compatible local object store for Parquet files (dev only; real MinIO/on-prem S3 in prod)
+
+```yaml
+# docker-compose.yml structure
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    depends_on: [postgres, minio]
+    ports: ["8000:8000"]
+
+  frontend:
+    build: ./frontend
+    ports: ["5173:5173"]
+
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: risk_validation
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    ports: ["9000:9000", "9001:9001"]
+    volumes:
+      - minio_data:/data
+```
+
+## Kubernetes (Production)
+- Separate Deployments for backend and frontend
+- PostgreSQL via StatefulSet or managed on-prem DB
+- Secrets via Kubernetes Secrets (never in ConfigMaps)
+- Horizontal Pod Autoscaler on backend (min 2, max 8 replicas)
+- Resource limits must be set — DuckDB is memory-intensive: request 4Gi, limit 16Gi per backend pod
+- Liveness and readiness probes on `/health` endpoint
+
+## Data Volume Mounts
+- Parquet files on S3-compatible storage are accessed via network — never mounted as volumes
+- PostgreSQL data must be on a persistent volume with backup policy
+
+## Security Rules
+- All inter-service communication within the cluster only
+- TLS termination at ingress (internal CA certificate)
+- Backend never exposes S3 credentials to frontend — all S3 access is server-side only
+- PostgreSQL password rotated via secret management (Vault or k8s Secrets)
+- No debug endpoints in production (`APP_ENV=production` disables `/docs`, `/redoc`)
+
+## Health Checks
+Backend must expose:
+```
+GET /health          # liveness — returns 200 if app is running
+GET /health/ready    # readiness — checks DuckDB pool, PostgreSQL, S3 connectivity
+```
+
+## Parquet Data Pipeline (Out of Scope for App — But Must Be Compatible)
+The Parquet files are produced by an external process. The app must be able to discover new runs without restarting. `parquet_catalog.py` polls S3 for new partitions every 5 minutes and registers new runs in PostgreSQL automatically.
+
+Parquet partition path structure the app expects:
+```
+s3://market-risk-parquet/runs/
+  cob_date=2024-01-15/
+    methodology=TRADITIONAL_GRID/
+      run_id=abc123/
+        part-0001.parquet
+        part-0002.parquet
+    methodology=NEW_GRID/
+      run_id=def456/
+        ...
+    methodology=FULL_REVAL/
+      run_id=ghi789/
+        ...
+```
+This structure enables DuckDB hive partitioning and must never be changed without updating `parquet_catalog.py`.

@@ -1,0 +1,102 @@
+---
+description: Project overview, goals, data model, and business rules. Always applied to every agent session.
+globs:
+alwaysApply: true
+---
+
+# Project: Market Risk P&L Methodology Comparison & Validation Tool
+
+## What This Is
+A **model validation workbench** for a bank's market risk team. The sole purpose is to compare three P&L vector calculation methodologies — Traditional Grid (production), New Grid (new system under evaluation), and Full Revaluation — across trading books, desks, and business areas. This is NOT a production risk reporting tool.
+
+## The Three Methodologies
+- **TRADITIONAL_GRID** — production system. P&L = risk sensitivities × preset shock grid.
+- **NEW_GRID** — enhanced grid approach on a new system, under evaluation.
+- **FULL_REVAL** — full position repricing against historical scenarios. The theoretical benchmark.
+
+Every table, chart, and query in this application shows all three side-by-side with signed difference columns. This three-way comparison is never optional — it is the entire purpose of the application.
+
+## The Run Concept (Critical)
+The atomic unit of data is a **Run**, not a CoB date or methodology alone. A Run = CoB date + methodology + configuration parameters (grid ID, scenario set, model version). Comparisons are always between runs. Two runs with the same methodology but different configurations are valid comparison targets.
+
+```python
+class Run(BaseModel):
+    run_id: str
+    cob_date: date
+    methodology: Literal["TRADITIONAL_GRID", "NEW_GRID", "FULL_REVAL"]
+    configuration: dict       # grid_id, scenario_set, model_version, etc.
+    run_timestamp: datetime
+    parquet_path: str         # S3 prefix for this run
+```
+
+## The Filter Context (Central Object)
+Every API call and every URL state is built around a FilterContext. It accumulates as the user drills down and through.
+
+```python
+class FilterContext(BaseModel):
+    run_ids: list[str]            # 2 or 3 run_ids being compared
+    cob_date: date
+    business_area: str | None = None
+    desk: str | None = None
+    book_id: str | None = None
+    product_group: str | None = None
+    product: str | None = None
+    risk_factor_group: str | None = None
+    risk_factor: str | None = None
+    exclude_flagged: bool = True
+    group_by: str                 # current aggregation dimension
+    drill_target: str | None = None
+```
+
+## Parquet Schema (Immutable — Never Change)
+```
+run_id              STRING    PARTITION KEY
+cob_date            DATE      PARTITION KEY
+methodology         STRING    PARTITION KEY
+business_area       STRING
+desk                STRING
+book_id             STRING
+product_group       STRING
+product             STRING
+risk_factor_group   STRING
+risk_factor         STRING
+scenario_index      INT32
+pnl_value           FLOAT64
+```
+
+## Dimension Hierarchies
+- **Organisational:** Business Area → Desk → Trading Book (~2,000 books)
+- **Product:** Product Group → Product
+- **Risk Factor:** Risk Factor Group → Risk Factor
+- **Time:** CoB Date (up to 750 dates, 3 years history), Scenario Index (500–1,000 per position)
+
+## Drill-Down vs Drill-Through
+- **Drill-Down:** Same dimension, next level. Adds a filter for the clicked row, advances `group_by` one step down the hierarchy.
+- **Drill-Through:** Pivots to a different dimension. `group_by` switches (e.g. desk → risk_factor_group) while all current filters are preserved.
+
+## Difference Columns (Always Signed)
+- `delta_ng_tg` = New Grid − Traditional Grid
+- `delta_fr_tg` = Full Reval − Traditional Grid
+- `delta_fr_ng` = Full Reval − New Grid
+Absolute deviation is a secondary column. Direction of deviation must always be preserved.
+
+## Non-Negotiable Business Rules
+1. Parquet source files are **read-only**. Never write to them. Flags and annotations go to PostgreSQL only.
+2. Data is **never fully loaded into memory**. All aggregation happens in DuckDB SQL.
+3. `exclude_flagged=True` must cause **all statistics** (VaR, ES, IQR, MAD) to recalculate on the filtered dataset.
+4. URL query params are the source of truth for filter state. If Zustand and URL diverge, URL wins.
+5. Never show raw scenario rows unless the user is at vector-detail level scoped to a single book × risk factor × run.
+6. Every query must be parameterised. No f-string SQL construction anywhere.
+
+## Build Phases
+- **Phase 1 (Now):** Core query engine, run selector, summary table, drill-down (org hierarchy), drill-through (risk factor), P&L vector charts, statistical panel, breadcrumb, SSO auth, CSV/Excel export.
+- **Phase 2:** Outlier flagging + exclusion, IQR/MAD outlier detection, multi-date trend view, product drill-through, JIRA integration, annotations.
+- **Phase 3:** Query caching (Redis), audit dashboard, RBAC data restrictions, performance tuning.
+
+## Primary Users
+Market Risk Managers and Model Validation Quants. UI must be intuitive for non-engineers. Query response target: <5s for aggregated views, <15s for vector detail.
+
+
+
+
+

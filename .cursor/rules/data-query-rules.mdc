@@ -1,0 +1,126 @@
+---
+description: Critical rules for DuckDB queries, Parquet access, statistics, and outlier handling. Applied when working on db/, services/, and any file that touches data queries.
+globs: backend/app/db/**,backend/app/services/**
+alwaysApply: false
+---
+
+# Data Query & Statistics Rules
+
+## The Cardinal Rule: Never Load Full Data Into Memory
+Every query MUST filter on Parquet partition columns first, then aggregate in SQL. Python only handles the result set, never the raw data.
+
+**WRONG — never do this:**
+```python
+df = duckdb.query("SELECT * FROM parquet_scan('s3://...')").df()
+filtered = df[df['desk'] == desk]
+var = filtered['pnl_value'].quantile(0.01)
+```
+
+**RIGHT — always do this:**
+```python
+sql = """
+    SELECT
+        book_id,
+        percentile_cont(0.01) WITHIN GROUP (ORDER BY pnl_value) AS var_99,
+        percentile_cont(0.025) WITHIN GROUP (ORDER BY pnl_value) AS var_975,
+        AVG(pnl_value) FILTER (WHERE pnl_value <= percentile_cont(0.025)
+            WITHIN GROUP (ORDER BY pnl_value) OVER ()) AS es_975
+    FROM parquet_scan(?, hive_partitioning=true)
+    WHERE cob_date = ?
+      AND methodology = ?
+      AND desk = ?
+    GROUP BY book_id
+    ORDER BY var_99 ASC
+    LIMIT 10000
+"""
+result = conn.execute(sql, [path, cob_date, methodology, desk]).df()
+```
+
+## Parquet Scanning Rules
+- Always use `hive_partitioning=true` so DuckDB uses partition pruning
+- Always filter on `cob_date`, `methodology`, and `run_id` in every query — these are the partition columns
+- Use `parquet_scan(glob_path)` with a glob that scopes to the relevant run partitions
+- S3 credentials are set once at connection time via `SET s3_*` — never in query strings
+
+## Three-Way Comparison Query Pattern
+When comparing runs, use conditional aggregation in a single query rather than three separate queries and Python merging:
+
+```sql
+SELECT
+    desk,
+    -- Traditional Grid
+    percentile_cont(0.01) WITHIN GROUP (ORDER BY pnl_value)
+        FILTER (WHERE run_id = ?) AS var99_tg,
+    -- New Grid
+    percentile_cont(0.01) WITHIN GROUP (ORDER BY pnl_value)
+        FILTER (WHERE run_id = ?) AS var99_ng,
+    -- Full Reval
+    percentile_cont(0.01) WITHIN GROUP (ORDER BY pnl_value)
+        FILTER (WHERE run_id = ?) AS var99_fr,
+    -- Differences (computed in SQL)
+    var99_ng - var99_tg AS delta_ng_tg,
+    var99_fr - var99_tg AS delta_fr_tg
+FROM parquet_scan(?, hive_partitioning=true)
+WHERE cob_date = ?
+  AND run_id IN (?, ?, ?)
+GROUP BY desk
+```
+
+## Required Statistical Measures
+Always compute and return all of these for every comparison result set. Statistics service must implement all:
+
+| Measure | DuckDB Function |
+|---|---|
+| VaR 99% | `percentile_cont(0.01) WITHIN GROUP (ORDER BY pnl_value)` |
+| VaR 97.5% | `percentile_cont(0.025) WITHIN GROUP (ORDER BY pnl_value)` |
+| ES 97.5% | Mean of values below VaR 97.5% threshold |
+| Mean | `AVG(pnl_value)` |
+| Std Dev | `STDDEV_SAMP(pnl_value)` |
+| IQR of diff vector | `Q3(delta) - Q1(delta)` on per-scenario differences |
+| MAD of diff vector | `MEDIAN(ABS(delta - MEDIAN(delta)))` |
+| Q1 / Median / Q3 of diff | `percentile_cont([0.25, 0.5, 0.75])` |
+
+The **difference vector** is computed scenario-by-scenario: for each `scenario_index`, compute `pnl_full_reval - pnl_traditional_grid`. Statistical measures of this difference vector are the primary deviation metrics.
+
+## Outlier Detection Logic
+Implement two levels:
+
+**Scenario-level outlier** (within a single P&L vector):
+- A scenario is an outlier if: `|delta_i - median(delta)| > k × IQR(delta)` where k is user-configurable (default 3.0)
+
+**Position-level outlier** (across the population of books):
+- A book × risk factor is an outlier if its IQR-based deviation score is beyond the 95th percentile of the distribution of IQR scores across all books in the current view
+
+## Flag Exclusion Query Pattern
+When `exclude_flagged=True`, add a LEFT ANTI JOIN or NOT EXISTS against the flags table:
+
+```sql
+WHERE NOT EXISTS (
+    SELECT 1 FROM outlier_flags f
+    WHERE f.run_id = t.run_id
+      AND f.cob_date = t.cob_date
+      AND f.book_id = t.book_id
+      AND (f.risk_factor IS NULL OR f.risk_factor = t.risk_factor)
+      AND (f.scenario_index IS NULL OR f.scenario_index = t.scenario_index)
+      AND f.is_active = true
+)
+```
+
+This logic lives exclusively in `query_builder._apply_flag_exclusion()`. Never duplicate it elsewhere.
+
+## Parquet Catalog
+`parquet_catalog.py` is responsible for:
+- Discovering available runs by scanning S3 partition structure
+- Registering run metadata in PostgreSQL on first discovery
+- Providing glob paths for a given set of run_ids
+- Caching the catalog in memory with a configurable TTL (default 5 minutes)
+
+Never hard-code S3 paths in queries. Always resolve paths via the catalog.
+
+## Performance Rules
+- Every query must complete within 30 seconds (hard timeout via DuckDB connection pool)
+- For summary views (top-level aggregation), target <5s
+- For vector detail (single book × risk factor), target <15s
+- If a query exceeds 10s, log a performance warning with full query context
+- Use `EXPLAIN ANALYZE` output in development to verify partition pruning is working
+
