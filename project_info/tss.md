@@ -74,23 +74,23 @@
 9. JSON response returned to browser
 10. TanStack Query caches response keyed by FilterContext hash
 
-### 1.3 Technology Versions (Pin These)
+### 1.3 Technology Versions 
 
-| Component | Version |
-|---|---|
-| Python | 3.11.x |
-| FastAPI | 0.111.x |
-| DuckDB | 0.10.x |
-| SQLAlchemy | 2.0.x |
-| Pydantic | 2.x |
-| React | 18.3.x |
-| TypeScript | 5.4.x |
-| AG Grid | 31.x (Community) |
-| ECharts | 5.5.x |
-| Zustand | 4.5.x |
-| TanStack Query | 5.x |
-| PostgreSQL | 15.x |
-| Node.js | 20 LTS |
+| Component | 
+|---|
+| Python | 
+| FastAPI | 
+| DuckDB | 
+| SQLAlchemy |
+| Pydantic | 
+| React | 
+| TypeScript |
+| AG Grid | 
+| ECharts | 
+| Zustand | 
+| TanStack Query | 
+| PostgreSQL | 
+| Node.js | 
 
 ---
 
@@ -397,8 +397,8 @@ class QueryBuilder:
     def _apply_filters(self, ctx: FilterContext) -> tuple[str, dict]:
         """Builds parameterised WHERE clauses from all non-None FilterContext fields."""
 
-    def _apply_flag_exclusion(self, ctx: FilterContext, params: dict) -> tuple[str, dict]:
-        """Adds flag exclusion subquery when ctx.exclude_flagged=True."""
+    def _apply_flag_exclusion(self, flags: list[FlagRecord]) -> tuple[str, dict]:
+        """Returns (sql_fragment, params) for NOT EXISTS (VALUES ...). Caller fetches flags from flag_service and merges params into main query params."""
 
     def _get_group_by_column(self, group_by: str) -> str:
         """Maps group_by string to SQL column name. Validates against whitelist."""
@@ -516,7 +516,7 @@ Flags live in PostgreSQL. Parquet data is queried by DuckDB. These must be joine
 
 ### 6.2 Implementation
 
-At query time, `flag_service.py` fetches all active flags for the relevant `run_id` + `cob_date` combination from PostgreSQL (fast: indexed, small result set). These are passed to the query builder which creates an in-memory DuckDB `VALUES` clause:
+At query time, `flag_service.py` fetches all active flags for the relevant `run_id` + `cob_date` combination from PostgreSQL (fast: indexed, small result set). These are passed to the query builder which creates an in-memory DuckDB `VALUES` clause. **All flag field values must be bound via DuckDB named parameters (`$name`); no string interpolation of run_id, book_id, risk_factor, or scenario_index is permitted.** This prevents SQL injection and correctly handles values that contain quotes or other special characters.
 
 ```python
 # In flag_service.py
@@ -527,23 +527,31 @@ async def get_active_flags_for_query(
     """Fetch from PostgreSQL. Results cached in-process for 60s per run+date combo."""
     ...
 
-# In query_builder._apply_flag_exclusion()
-def _apply_flag_exclusion(self, flags: list[FlagRecord], params: dict) -> str:
+# In query_builder._apply_flag_exclusion() — returns (sql_fragment, params_update).
+# Caller merges params_update into the main query params before execution.
+def _apply_flag_exclusion(self, flags: list[FlagRecord]) -> tuple[str, dict]:
     if not flags:
-        return ""
+        return "", {}
 
-    # Build a VALUES table of (run_id, book_id, risk_factor, scenario_index)
-    # NULL values in risk_factor/scenario_index mean "exclude all"
-    values = ", ".join(
-        f"('{f.run_id}', '{f.book_id}', "
-        f"{'NULL' if f.risk_factor is None else repr(f.risk_factor)}, "
-        f"{'NULL' if f.scenario_index is None else f.scenario_index})"
-        for f in flags
-    )
+    # Build VALUES with one ($run, $book, $rf, $scenario) per flag; add to params.
+    # NULL in risk_factor/scenario_index means "exclude all" at that granularity.
+    placeholders = []
+    params: dict = {}
+    for i, f in enumerate(flags):
+        run_k = f"flag_{i}_run"
+        book_k = f"flag_{i}_book"
+        rf_k = f"flag_{i}_rf"
+        sc_k = f"flag_{i}_sc"
+        placeholders.append(f"(${run_k}, ${book_k}, ${rf_k}, ${sc_k})")
+        params[run_k] = f.run_id
+        params[book_k] = f.book_id
+        params[rf_k] = f.risk_factor  # None → NULL in DuckDB
+        params[sc_k] = f.scenario_index  # None → NULL in DuckDB
 
-    return f"""
+    values_sql = ", ".join(placeholders)
+    sql_fragment = f"""
         AND NOT EXISTS (
-            SELECT 1 FROM (VALUES {values})
+            SELECT 1 FROM (VALUES {values_sql})
                 AS flags(run_id, book_id, risk_factor, scenario_index)
             WHERE flags.run_id = base.run_id
               AND flags.book_id = base.book_id
@@ -551,7 +559,10 @@ def _apply_flag_exclusion(self, flags: list[FlagRecord], params: dict) -> str:
               AND (flags.scenario_index IS NULL OR flags.scenario_index = base.scenario_index)
         )
     """
+    return sql_fragment.strip(), params
 ```
+
+The query builder merges the returned `params` into its main parameter dict before calling `conn.execute(sql, params)`. DuckDB binds `None` as SQL NULL. Unit tests must verify that flags whose fields contain single quotes, double quotes, or backslashes are handled safely (no syntax error, no injection); see `tests/unit/test_flag_exclusion.py`.
 
 ### 6.3 Flag Caching
 
